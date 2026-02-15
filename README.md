@@ -5,8 +5,7 @@
 1. Chrome 주소창에서 `chrome://extensions` 열기
 2. 우측 상단 `개발자 모드` 활성화
 3. `압축해제된 확장 프로그램을 로드합니다` 클릭
-4. 이 폴더 선택
-- `/Users/junghoon/.codex/worktrees/b995/auto_betman/scripts/chrome_extension/betman_purchase_push`
+4. 다운로드 받은 zip파일 압축해제 후 폴더 선택
 5. 확장 옵션에서 Discord Webhook URL 저장
 
 ## 사용
