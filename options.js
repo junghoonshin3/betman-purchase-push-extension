@@ -1,4 +1,5 @@
 const STORAGE_KEY_WEBHOOK = "webhook_url";
+const STORAGE_KEY_TEST_FORCE_LATEST_CAPTURE = "test_force_latest_capture_on_history";
 
 function normalizeText(input) {
   return String(input || "").trim();
@@ -21,13 +22,20 @@ function setStatus(message, kind = "") {
 
 async function load() {
   const input = document.getElementById("webhook");
-  const data = await chrome.storage.local.get([STORAGE_KEY_WEBHOOK]);
+  const checkbox = document.getElementById("test-force-latest-capture");
+  const data = await chrome.storage.local.get([
+    STORAGE_KEY_WEBHOOK,
+    STORAGE_KEY_TEST_FORCE_LATEST_CAPTURE,
+  ]);
   input.value = normalizeText(data[STORAGE_KEY_WEBHOOK] || "");
+  checkbox.checked = Boolean(data[STORAGE_KEY_TEST_FORCE_LATEST_CAPTURE]);
 }
 
 async function save() {
   const input = document.getElementById("webhook");
+  const checkbox = document.getElementById("test-force-latest-capture");
   const value = normalizeText(input.value);
+  const testForceLatestCaptureOnHistory = Boolean(checkbox && checkbox.checked);
 
   if (!value) {
     setStatus("Webhook URL을 입력하세요.", "error");
@@ -38,14 +46,24 @@ async function save() {
     return;
   }
 
-  await chrome.storage.local.set({ [STORAGE_KEY_WEBHOOK]: value });
+  await chrome.storage.local.set({
+    [STORAGE_KEY_WEBHOOK]: value,
+    [STORAGE_KEY_TEST_FORCE_LATEST_CAPTURE]: testForceLatestCaptureOnHistory,
+  });
   setStatus("저장 완료", "ok");
 }
 
 async function clearWebhook() {
-  await chrome.storage.local.remove([STORAGE_KEY_WEBHOOK]);
+  await chrome.storage.local.remove([
+    STORAGE_KEY_WEBHOOK,
+    STORAGE_KEY_TEST_FORCE_LATEST_CAPTURE,
+  ]);
   const input = document.getElementById("webhook");
+  const checkbox = document.getElementById("test-force-latest-capture");
   input.value = "";
+  if (checkbox) {
+    checkbox.checked = false;
+  }
   setStatus("삭제 완료", "ok");
 }
 

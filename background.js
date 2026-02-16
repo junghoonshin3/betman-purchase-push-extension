@@ -64,45 +64,86 @@ async function captureVisibleTab(windowId) {
     return { ok: true, dataUrl };
   };
 
-  const errors = [];
-  const hasWindowId = windowId !== undefined && windowId !== null;
-  try {
-    return await tryCapture(windowId);
-  } catch (error) {
-    console.warn("[BetmanPushExt] captureVisibleTab first attempt failed", {
-      windowId: hasWindowId ? windowId : "(auto)",
-      reason: normalizeText(error instanceof Error ? error.message : String(error)).slice(0, 200),
-    });
-    errors.push(error);
-  }
+  const normalizedErrors = [];
+  const rawErrors = [];
+  const pushError = (label, error) => {
+    const reason = normalizeText(error instanceof Error ? error.message : String(error)).slice(0, 200);
+    normalizedErrors.push(`${label}:${reason}`);
+    rawErrors.push(error);
+  };
 
-  if (hasWindowId) {
-    console.warn("[BetmanPushExt] captureVisibleTab retry with auto window");
+  const captureWithLabel = async (targetWindowId, label) => {
     try {
-      return await tryCapture(undefined);
+      const result = await tryCapture(targetWindowId);
+      return result;
     } catch (error) {
-      console.warn("[BetmanPushExt] captureVisibleTab retry failed", {
+      pushError(label, error);
+      console.warn("[BetmanPushExt] captureVisibleTab attempt failed", {
+        label,
+        windowId: targetWindowId !== undefined && targetWindowId !== null ? targetWindowId : "(auto)",
         reason: normalizeText(error instanceof Error ? error.message : String(error)).slice(0, 200),
       });
-      errors.push(error);
+      return null;
+    }
+  };
+
+  const attemptSpecs = [];
+  const hasWindowId = windowId !== undefined && windowId !== null;
+  if (hasWindowId) {
+    attemptSpecs.push({ windowId, label: `sender_window_${windowId}` });
+  }
+  attemptSpecs.push({ windowId: undefined, label: "auto_window" });
+
+  let activeTabWindowId = null;
+  try {
+    const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const activeTab = Array.isArray(activeTabs) && activeTabs.length > 0 ? activeTabs[0] : null;
+    if (activeTab && Number.isInteger(activeTab.windowId)) {
+      activeTabWindowId = activeTab.windowId;
+      if (!attemptSpecs.some((spec) => spec.windowId === activeTabWindowId)) {
+        attemptSpecs.push({ windowId: activeTabWindowId, label: `active_window_${activeTabWindowId}` });
+      }
+    }
+  } catch (error) {
+    pushError("active_tab_query", error);
+  }
+
+  for (const spec of attemptSpecs) {
+    const result = await captureWithLabel(spec.windowId, spec.label);
+    if (result) {
+      return result;
     }
   }
 
-  const lastError = errors.length > 0 ? errors[errors.length - 1] : new Error("capture failed");
-  const details = errors
-    .map((error, index) => `${index + 1}:${normalizeText(error instanceof Error ? error.message : String(error))}`)
-    .join(" | ")
-    .slice(0, 500);
+  const lastError = rawErrors.length > 0 ? rawErrors[rawErrors.length - 1] : new Error("capture failed");
+  const initialCode = classifyCaptureErrorCode(lastError);
+  if (initialCode === "capture_tab_not_active") {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (activeTabWindowId !== null) {
+      const result = await captureWithLabel(activeTabWindowId, `active_window_retry_${activeTabWindowId}`);
+      if (result) {
+        return result;
+      }
+    } else {
+      const result = await captureWithLabel(undefined, "auto_window_retry");
+      if (result) {
+        return result;
+      }
+    }
+  }
+
+  const finalError = rawErrors.length > 0 ? rawErrors[rawErrors.length - 1] : lastError;
+  const details = normalizedErrors.join(" | ").slice(0, 500);
 
   const result = {
     ok: false,
-    code: classifyCaptureErrorCode(lastError),
+    code: classifyCaptureErrorCode(finalError),
     details: details || "capture_visible_tab_failed",
   };
 
   console.error("[BetmanPushExt] captureVisibleTab failed", {
     windowId: hasWindowId ? windowId : "(auto)",
-    retried: hasWindowId,
+    retried: true,
     code: result.code,
     details: result.details,
   });
@@ -199,6 +240,83 @@ async function sendWebhookImage({ webhookUrl, dataUrl, filename, content }) {
   };
 }
 
+async function sendWebhookText({ webhookUrl, content }) {
+  const preflight = await preflightWebhook(webhookUrl);
+  if (!(preflight.status >= 200 && preflight.status < 300)) {
+    console.error("[BetmanPushExt] webhook preflight failed", preflight);
+    return {
+      ok: false,
+      code: "webhook_preflight_failed",
+      details: preflight,
+    };
+  }
+
+  const messageContent = String(content || "").trim().slice(0, 1900);
+  if (!messageContent) {
+    return {
+      ok: false,
+      code: "webhook_send_failed",
+      details: "content_missing",
+    };
+  }
+
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt += 1) {
+    try {
+      const response = await fetch(
+        `${webhookUrl}${webhookUrl.includes("?") ? "&" : "?"}wait=true`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            username: "응큼픽 딱걸렸네",
+            content: messageContent,
+          }),
+          credentials: "omit",
+          cache: "no-store",
+        },
+      );
+      const text = await response.text();
+      if (response.ok) {
+        return { ok: true };
+      }
+
+      const retryMs = parseRetryAfterMs(response.status, text, response.headers);
+      const retriable = response.status === 429 || response.status >= 500;
+      if (!retriable || attempt >= MAX_RETRIES) {
+        console.error("[BetmanPushExt] webhook text failed", {
+          attempt,
+          status: response.status,
+          body: normalizeText(text).slice(0, 200),
+        });
+        return {
+          ok: false,
+          code: "webhook_send_failed",
+          status: response.status,
+          body: normalizeText(text).slice(0, 200),
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.max(400, retryMs)));
+    } catch (error) {
+      if (attempt >= MAX_RETRIES) {
+        console.error("[BetmanPushExt] webhook text request error", error);
+        return {
+          ok: false,
+          code: "webhook_send_failed",
+          details: String(error),
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
+    }
+  }
+
+  return {
+    ok: false,
+    code: "webhook_send_failed",
+  };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void (async () => {
     try {
@@ -216,6 +334,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (message.type === "SEND_WEBHOOK_IMAGE") {
         const result = await sendWebhookImage(message.payload || {});
+        sendResponse(result);
+        return;
+      }
+
+      if (message.type === "SEND_WEBHOOK_TEXT") {
+        const result = await sendWebhookText(message.payload || {});
         sendResponse(result);
         return;
       }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "응큼픽 딱걸렸네",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Detect Betman purchases in real time and push ticket screenshots to Discord webhook.",
   "permissions": ["storage", "tabs", "activeTab"],
   "host_permissions": [

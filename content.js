@@ -3,6 +3,7 @@
 
   const STORAGE_KEYS = Object.freeze({
     webhookUrl: "webhook_url",
+    testForceLatestCaptureOnHistory: "test_force_latest_capture_on_history",
     sentMap: "sent_map_v1",
     lastSeenHeadSlipId: "last_seen_head_slip_id_v1",
   });
@@ -24,6 +25,14 @@
   const MAX_UPLOAD_BYTES = 7_500_000;
   const PRIMARY_MAX_WIDTH = 1600;
   const FALLBACK_MAX_WIDTH = 1200;
+  const SEGMENT_CAPTURE_MAX_ATTEMPTS = 3;
+  const SCROLL_SETTLE_TIMEOUT_MS = 1200;
+  const SCROLL_SETTLE_INTERVAL_MS = 80;
+  const SCROLL_SETTLE_STABLE_COUNT = 2;
+  const VIEWPORT_STABLE_TOLERANCE_PX = 8;
+  const CAPTURE_VISIBLE_TAB_MIN_INTERVAL_MS = 550;
+  const CAPTURE_RETRY_DELAY_MS = 600;
+  const HISTORY_TEST_RETRY_DELAYS_MS = [700, 1200, 1800, 2500];
 
   const PURCHASE_HISTORY_PATH = "/main/mainPage/mypage/myPurchaseWinList.do";
   const PAYMENT_RESULT_PATH = "/main/mainPage/mypage/myPaymentResult.do";
@@ -35,6 +44,7 @@
   const BRIDGE_REQUEST_POST_METHOD_REQUEST_EVENT = "betman_push_request_post_method_request";
   const BRIDGE_REQUEST_POST_METHOD_RESPONSE_EVENT = "betman_push_request_post_method_response";
   const ALERT_CONTENT_TEXT = "🚨 응큼픽 감지!!!!!!!!!!!!!!!!!!!!!!! 🚨";
+  const ALERT_TEXT_FALLBACK_TITLE = "🚨 응큼픽 감지 (이미지 캡처 실패) 🚨";
 
   const PAPER_AREA_SELECTORS = ["#paperTr #paperArea", "#paperArea"];
 
@@ -58,6 +68,22 @@
     ERROR_CODE.PAPER_AREA_NOT_READY,
     ERROR_CODE.HISTORY_POLL_FAILED,
     ERROR_CODE.OPEN_GAME_PAPER_FAILED,
+    ERROR_CODE.SCREENSHOT_CAPTURE_FAILED,
+    ERROR_CODE.PAPER_AREA_CAPTURE_FAILED,
+    ERROR_CODE.WEBHOOK_SEND_FAILED,
+  ]);
+
+  const TEXT_FALLBACK_ERROR_CODES = new Set([
+    ERROR_CODE.SCREENSHOT_CAPTURE_FAILED,
+    ERROR_CODE.PAPER_AREA_CAPTURE_FAILED,
+    ERROR_CODE.WEBHOOK_SEND_FAILED,
+  ]);
+
+  const HISTORY_TEST_RETRIABLE_CODES = new Set([
+    ERROR_CODE.ROW_NOT_FOUND,
+    ERROR_CODE.OPEN_GAME_PAPER_FAILED,
+    ERROR_CODE.PAPER_AREA_NOT_READY,
+    ERROR_CODE.SCREENSHOT_CAPTURE_FAILED,
   ]);
 
   const frameKind = (() => {
@@ -103,11 +129,122 @@
   let pushInProgress = false;
   let pendingResumeInProgress = false;
   let bridgeReadyPromise = null;
+  let webhookCacheReady = false;
   let cachedWebhookUrl = "";
+  let cachedTestForceLatestCaptureOnHistory = false;
+  let testForceLatestCaptureCacheReady = false;
+  let lastCaptureVisibleTabCallAt = 0;
+  let historyTestCaptureInProgress = false;
+  let lastHistoryTestCaptureToken = "";
+  let historyTestRetryToken = "";
+  let historyTestRetryAttempt = 0;
+  let historyTestRetryTimer = null;
   let navigationHooksInstalled = false;
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function isScrollKeyEvent(event) {
+    const key = String(event && event.key ? event.key : "");
+    return (
+      key === "ArrowUp" ||
+      key === "ArrowDown" ||
+      key === "ArrowLeft" ||
+      key === "ArrowRight" ||
+      key === "PageUp" ||
+      key === "PageDown" ||
+      key === "Home" ||
+      key === "End" ||
+      key === " " ||
+      key === "Spacebar"
+    );
+  }
+
+  async function withScrollLock(task) {
+    const stopScrollEvent = (event) => {
+      if (event.type === "keydown" && !isScrollKeyEvent(event)) {
+        return;
+      }
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+      event.stopPropagation();
+    };
+
+    const applyStyle = (node, prop, value, restores) => {
+      if (!node || !node.style) {
+        return;
+      }
+      const previous = node.style[prop];
+      restores.push(() => {
+        node.style[prop] = previous;
+      });
+      node.style[prop] = value;
+    };
+
+    const restores = [];
+    const root = document.documentElement;
+    const body = document.body;
+
+    window.addEventListener("wheel", stopScrollEvent, { capture: true, passive: false });
+    window.addEventListener("touchmove", stopScrollEvent, { capture: true, passive: false });
+    window.addEventListener("keydown", stopScrollEvent, { capture: true });
+
+    applyStyle(root, "overscrollBehavior", "none", restores);
+    applyStyle(root, "scrollBehavior", "auto", restores);
+    applyStyle(root, "touchAction", "none", restores);
+    applyStyle(body, "overscrollBehavior", "none", restores);
+    applyStyle(body, "scrollBehavior", "auto", restores);
+    applyStyle(body, "touchAction", "none", restores);
+
+    try {
+      return await task();
+    } finally {
+      window.removeEventListener("wheel", stopScrollEvent, true);
+      window.removeEventListener("touchmove", stopScrollEvent, true);
+      window.removeEventListener("keydown", stopScrollEvent, true);
+      for (let index = restores.length - 1; index >= 0; index -= 1) {
+        try {
+          restores[index]();
+        } catch (_error) {
+          // Ignore style restoration errors.
+        }
+      }
+    }
+  }
+
+  async function waitForScrollSettled(timeoutMs = SCROLL_SETTLE_TIMEOUT_MS) {
+    const deadline = Date.now() + Math.max(200, Number(timeoutMs || SCROLL_SETTLE_TIMEOUT_MS));
+    let stableCount = 0;
+    let lastX = Math.round(window.scrollX);
+    let lastY = Math.round(window.scrollY);
+
+    while (Date.now() < deadline) {
+      await sleep(SCROLL_SETTLE_INTERVAL_MS);
+      const currentX = Math.round(window.scrollX);
+      const currentY = Math.round(window.scrollY);
+      if (Math.abs(currentX - lastX) <= 1 && Math.abs(currentY - lastY) <= 1) {
+        stableCount += 1;
+        if (stableCount >= SCROLL_SETTLE_STABLE_COUNT) {
+          return {
+            ok: true,
+            x: currentX,
+            y: currentY,
+          };
+        }
+      } else {
+        stableCount = 0;
+      }
+      lastX = currentX;
+      lastY = currentY;
+    }
+
+    return {
+      ok: false,
+      x: Math.round(window.scrollX),
+      y: Math.round(window.scrollY),
+    };
   }
 
   function normalizeText(input) {
@@ -461,18 +598,110 @@
   async function refreshWebhookCache() {
     if (!extensionRuntimeAvailable) {
       cachedWebhookUrl = "";
+      webhookCacheReady = true;
       return cachedWebhookUrl;
     }
     const data = await chrome.storage.local.get([STORAGE_KEYS.webhookUrl]);
     cachedWebhookUrl = normalizeText(data[STORAGE_KEYS.webhookUrl] || "");
+    webhookCacheReady = true;
     return cachedWebhookUrl;
   }
 
+  async function refreshTestForceLatestCaptureFlagCache() {
+    if (!extensionRuntimeAvailable) {
+      cachedTestForceLatestCaptureOnHistory = false;
+      testForceLatestCaptureCacheReady = true;
+      return cachedTestForceLatestCaptureOnHistory;
+    }
+    const data = await chrome.storage.local.get([STORAGE_KEYS.testForceLatestCaptureOnHistory]);
+    cachedTestForceLatestCaptureOnHistory = Boolean(data[STORAGE_KEYS.testForceLatestCaptureOnHistory]);
+    testForceLatestCaptureCacheReady = true;
+    return cachedTestForceLatestCaptureOnHistory;
+  }
+
   async function getWebhookUrl() {
-    if (cachedWebhookUrl) {
+    if (webhookCacheReady) {
       return cachedWebhookUrl;
     }
     return refreshWebhookCache();
+  }
+
+  async function isTestForceLatestCaptureOnHistoryEnabled() {
+    if (testForceLatestCaptureCacheReady) {
+      return cachedTestForceLatestCaptureOnHistory;
+    }
+    return refreshTestForceLatestCaptureFlagCache();
+  }
+
+  function getHistoryTestCaptureToken() {
+    return `${location.pathname}${location.search}`;
+  }
+
+  function clearHistoryTestRetryState() {
+    if (historyTestRetryTimer !== null) {
+      clearTimeout(historyTestRetryTimer);
+      historyTestRetryTimer = null;
+    }
+    historyTestRetryToken = "";
+    historyTestRetryAttempt = 0;
+  }
+
+  function buildSkipLogMeta({
+    reason,
+    queue = null,
+    webhookUrl = "",
+    testMode = false,
+  }) {
+    const queueSize = queue && Array.isArray(queue.slipIds) ? queue.slipIds.length : 0;
+    return {
+      reason: normalizeText(reason || "-") || "-",
+      queueSize,
+      webhookPresent: Boolean(normalizeText(webhookUrl || "")),
+      testMode: Boolean(testMode),
+      doc_url: location.href,
+    };
+  }
+
+  function extractCaptureCodeFromError(error) {
+    if (!error || !error.details || typeof error.details !== "object") {
+      return "";
+    }
+    return normalizeText(error.details.captureCode || "");
+  }
+
+  function scheduleHistoryTestCaptureRetry({ routeToken, nextAttempt, reason, failCode }) {
+    if (!routeToken) {
+      return false;
+    }
+    if (nextAttempt < 1 || nextAttempt > HISTORY_TEST_RETRY_DELAYS_MS.length) {
+      return false;
+    }
+    const delayMs = Number(HISTORY_TEST_RETRY_DELAYS_MS[nextAttempt - 1]);
+    if (!Number.isFinite(delayMs) || delayMs <= 0) {
+      return false;
+    }
+
+    if (historyTestRetryTimer !== null) {
+      clearTimeout(historyTestRetryTimer);
+      historyTestRetryTimer = null;
+    }
+
+    historyTestRetryToken = routeToken;
+    historyTestRetryAttempt = nextAttempt;
+    lastHistoryTestCaptureToken = routeToken;
+    historyTestRetryTimer = window.setTimeout(() => {
+      historyTestRetryTimer = null;
+      scheduleDetect(`history_test_retry_${nextAttempt}`);
+    }, delayMs);
+
+    console.warn("[BetmanPushExt] history_test_force_capture_retry_scheduled", {
+      reason: normalizeText(reason || "-") || "-",
+      attempt: nextAttempt,
+      delayMs,
+      failCode: normalizeText(failCode || "-") || "-",
+      doc_url: location.href,
+    });
+    return true;
   }
 
   async function setLastSeenHeadSlipId(slipId) {
@@ -667,6 +896,11 @@
     return RETRIABLE_PENDING_QUEUE_CODES.has(normalizeText(code || ""));
   }
 
+  function shouldAttemptTextFallback(code, attemptCount) {
+    const normalizedCode = normalizeText(code || "");
+    return TEXT_FALLBACK_ERROR_CODES.has(normalizedCode) && Number(attemptCount || 0) >= MAX_PENDING_RETRIES;
+  }
+
   async function loadSentMap() {
     if (!extensionRuntimeAvailable) {
       return {};
@@ -781,6 +1015,12 @@
   }
 
   async function captureVisibleTabDataUrl() {
+    const now = Date.now();
+    const waitMs = Math.max(0, lastCaptureVisibleTabCallAt + CAPTURE_VISIBLE_TAB_MIN_INTERVAL_MS - now);
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+    lastCaptureVisibleTabCallAt = Date.now();
     const response = await sendRuntimeMessage("CAPTURE_VISIBLE_TAB");
     if (!response.ok || !response.dataUrl) {
       console.warn("[BetmanPushExt] CAPTURE_VISIBLE_TAB failed", {
@@ -803,6 +1043,64 @@
       image.onerror = () => reject(new Error("image_decode_failed"));
       image.src = dataUrl;
     });
+  }
+
+  function readViewportSnapshot(element) {
+    const rect = element.getBoundingClientRect();
+    return {
+      scrollX: Math.round(window.scrollX),
+      scrollY: Math.round(window.scrollY),
+      rectTop: rect.top,
+      rectLeft: rect.left,
+    };
+  }
+
+  function isViewportSnapshotStable(before, after) {
+    if (!before || !after) {
+      return false;
+    }
+    return (
+      Math.abs(before.scrollX - after.scrollX) <= VIEWPORT_STABLE_TOLERANCE_PX &&
+      Math.abs(before.scrollY - after.scrollY) <= VIEWPORT_STABLE_TOLERANCE_PX &&
+      Math.abs(before.rectTop - after.rectTop) <= VIEWPORT_STABLE_TOLERANCE_PX &&
+      Math.abs(before.rectLeft - after.rectLeft) <= VIEWPORT_STABLE_TOLERANCE_PX
+    );
+  }
+
+  function extractCaptureFailureCode(error) {
+    if (error && error.details && typeof error.details === "object" && error.details.captureCode) {
+      return normalizeText(error.details.captureCode);
+    }
+    return normalizeText(getErrorCode(error));
+  }
+
+  function describeCaptureFailure(error) {
+    if (!error) {
+      return "";
+    }
+    const details = error && error.details;
+    if (details && typeof details === "object") {
+      const parts = [];
+      if (details.captureCode) {
+        parts.push(`captureCode=${normalizeText(details.captureCode)}`);
+      }
+      if (details.captureDetails) {
+        parts.push(`details=${normalizeText(details.captureDetails)}`);
+      }
+      if (Number.isFinite(Number(details.offset))) {
+        parts.push(`offset=${Number(details.offset)}`);
+      }
+      if (Number.isFinite(Number(details.attempt))) {
+        parts.push(`attempt=${Number(details.attempt)}`);
+      }
+      if (parts.length > 0) {
+        return parts.join(" ").slice(0, 300);
+      }
+    }
+    if (typeof details === "string") {
+      return normalizeText(details).slice(0, 300);
+    }
+    return normalizeText(error && error.message ? error.message : String(error)).slice(0, 300);
   }
 
   async function captureElementToCanvas(element) {
@@ -831,43 +1129,89 @@
       for (let offset = 0; offset < totalHeight; offset += step) {
         const targetY = Math.max(0, Math.floor(absTop + offset - 80));
         window.scrollTo({ top: targetY, left: Math.max(0, Math.floor(absLeft - 12)), behavior: "auto" });
-        await sleep(220);
+        await sleep(90);
+        await waitForScrollSettled();
 
-        const rect = element.getBoundingClientRect();
-        const visibleLeft = Math.max(0, rect.left);
-        const visibleTop = Math.max(0, rect.top);
-        const visibleRight = Math.min(window.innerWidth, rect.right);
-        const visibleBottom = Math.min(window.innerHeight, rect.bottom);
+        let segmentCaptured = false;
+        let segmentReachedBottom = false;
+        let lastSegmentError = null;
 
-        if (visibleRight <= visibleLeft || visibleBottom <= visibleTop) {
-          continue;
+        for (let attempt = 1; attempt <= SEGMENT_CAPTURE_MAX_ATTEMPTS; attempt += 1) {
+          const rect = element.getBoundingClientRect();
+          const visibleLeft = Math.max(0, rect.left);
+          const visibleTop = Math.max(0, rect.top);
+          const visibleRight = Math.min(window.innerWidth, rect.right);
+          const visibleBottom = Math.min(window.innerHeight, rect.bottom);
+
+          if (visibleRight <= visibleLeft || visibleBottom <= visibleTop) {
+            lastSegmentError = createError(ERROR_CODE.SCREENSHOT_CAPTURE_FAILED, {
+              captureCode: "element_not_visible",
+              offset,
+              attempt,
+            });
+            await sleep(80);
+            await waitForScrollSettled(700);
+            continue;
+          }
+
+          const visibleAbsLeft = window.scrollX + visibleLeft;
+          const visibleAbsTop = window.scrollY + visibleTop;
+          const signature = `${Math.round(visibleAbsLeft)}:${Math.round(visibleAbsTop)}`;
+          if (visited.has(signature)) {
+            segmentCaptured = true;
+            break;
+          }
+
+          const clipWidth = visibleRight - visibleLeft;
+          const clipHeight = visibleBottom - visibleTop;
+          const sx = Math.max(0, Math.floor(visibleLeft * dpr));
+          const sy = Math.max(0, Math.floor(visibleTop * dpr));
+          const sw = Math.max(1, Math.floor(clipWidth * dpr));
+          const sh = Math.max(1, Math.floor(clipHeight * dpr));
+          const dx = Math.max(0, Math.floor((visibleAbsLeft - absLeft) * dpr));
+          const dy = Math.max(0, Math.floor((visibleAbsTop - absTop) * dpr));
+          const beforeViewport = readViewportSnapshot(element);
+
+          try {
+            const dataUrl = await captureVisibleTabDataUrl();
+            const afterViewport = readViewportSnapshot(element);
+            if (!isViewportSnapshotStable(beforeViewport, afterViewport)) {
+              lastSegmentError = createError(ERROR_CODE.SCREENSHOT_CAPTURE_FAILED, {
+                captureCode: "viewport_unstable",
+                captureDetails: `before=${beforeViewport.scrollX},${beforeViewport.scrollY} after=${afterViewport.scrollX},${afterViewport.scrollY}`,
+                offset,
+                attempt,
+              });
+              await sleep(CAPTURE_RETRY_DELAY_MS);
+              await waitForScrollSettled(700);
+              continue;
+            }
+
+            const image = await dataUrlToImage(dataUrl);
+            ctx.drawImage(image, sx, sy, sw, sh, dx, dy, sw, sh);
+            visited.add(signature);
+            segmentCaptured = true;
+            segmentReachedBottom = dy + sh >= output.height - Math.ceil(2 * dpr);
+            break;
+          } catch (error) {
+            lastSegmentError = error;
+            if (attempt < SEGMENT_CAPTURE_MAX_ATTEMPTS) {
+              await sleep(CAPTURE_RETRY_DELAY_MS);
+              await waitForScrollSettled(700);
+            }
+          }
         }
 
-        const visibleAbsLeft = window.scrollX + visibleLeft;
-        const visibleAbsTop = window.scrollY + visibleTop;
-        const signature = `${Math.round(visibleAbsLeft)}:${Math.round(visibleAbsTop)}`;
-        if (visited.has(signature)) {
-          continue;
+        if (!segmentCaptured) {
+          throw createError(ERROR_CODE.SCREENSHOT_CAPTURE_FAILED, {
+            captureCode: extractCaptureFailureCode(lastSegmentError) || "segment_capture_failed",
+            captureDetails: describeCaptureFailure(lastSegmentError),
+            offset,
+            attempt: SEGMENT_CAPTURE_MAX_ATTEMPTS,
+          });
         }
-        visited.add(signature);
 
-        const dataUrl = await captureVisibleTabDataUrl();
-        const image = await dataUrlToImage(dataUrl);
-
-        const clipWidth = visibleRight - visibleLeft;
-        const clipHeight = visibleBottom - visibleTop;
-
-        const sx = Math.max(0, Math.floor(visibleLeft * dpr));
-        const sy = Math.max(0, Math.floor(visibleTop * dpr));
-        const sw = Math.max(1, Math.floor(clipWidth * dpr));
-        const sh = Math.max(1, Math.floor(clipHeight * dpr));
-
-        const dx = Math.max(0, Math.floor((visibleAbsLeft - absLeft) * dpr));
-        const dy = Math.max(0, Math.floor((visibleAbsTop - absTop) * dpr));
-
-        ctx.drawImage(image, sx, sy, sw, sh, dx, dy, sw, sh);
-
-        if (dy + sh >= output.height - Math.ceil(2 * dpr)) {
+        if (segmentReachedBottom) {
           break;
         }
       }
@@ -876,7 +1220,9 @@
     }
 
     if (visited.size === 0) {
-      throw createError(ERROR_CODE.SCREENSHOT_CAPTURE_FAILED);
+      throw createError(ERROR_CODE.SCREENSHOT_CAPTURE_FAILED, {
+        captureCode: "no_segment_captured",
+      });
     }
 
     return output;
@@ -884,7 +1230,7 @@
 
   async function captureElementAsBlob(element) {
     await waitForStableContent(element);
-    const canvas = await captureElementToCanvas(element);
+    const canvas = await withScrollLock(async () => captureElementToCanvas(element));
     return canvasToCompressedJpegBlob(canvas);
   }
 
@@ -1315,11 +1661,46 @@
     };
   }
 
-  async function captureHistorySlipAndSend({ webhookUrl, targetSlipId, reason }) {
+  function buildTextFallbackContent({ slipId, code, captureCode = "" }) {
+    const normalizedCode = normalizeText(code || ERROR_CODE.SCREENSHOT_CAPTURE_FAILED) || ERROR_CODE.SCREENSHOT_CAPTURE_FAILED;
+    const normalizedCaptureCode = normalizeText(captureCode || "");
+    const title = normalizedCode === ERROR_CODE.WEBHOOK_SEND_FAILED
+      ? "🚨 응큼픽 감지 (웹훅 전송 실패) 🚨"
+      : ALERT_TEXT_FALLBACK_TITLE;
+    const timestamp = new Date().toLocaleString("ko-KR", { hour12: false });
+    const lines = [
+      title,
+      `slipId: ${normalizeText(slipId || "-") || "-"}`,
+      `failure_code: ${normalizedCode}`,
+      `time: ${timestamp}`,
+    ];
+    if (normalizedCaptureCode) {
+      lines.splice(3, 0, `capture_code: ${normalizedCaptureCode}`);
+    }
+    return lines.join("\n");
+  }
+
+  async function sendTextToWebhook(webhookUrl, content = "") {
+    const response = await sendRuntimeMessage("SEND_WEBHOOK_TEXT", {
+      webhookUrl,
+      content: String(content || "").trim().slice(0, 1900),
+    });
+    if (response && response.ok) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      code: normalizeText((response && response.code) || ERROR_CODE.WEBHOOK_SEND_FAILED),
+      details: normalizeText((response && (response.details || response.body)) || ""),
+    };
+  }
+
+  async function captureHistorySlipAndSend({ webhookUrl, targetSlipId, reason, skipDedupe = false }) {
     const normalizedTargetSlipId = normalizeText(targetSlipId || "");
 
+    const shouldCheckDedupe = !skipDedupe;
     const earlyDedupKey = normalizedTargetSlipId ? `slip:${normalizedTargetSlipId}` : "";
-    if (earlyDedupKey && await isDuplicate(earlyDedupKey)) {
+    if (shouldCheckDedupe && earlyDedupKey && await isDuplicate(earlyDedupKey)) {
       console.warn("[BetmanPushExt] poll skip reason=already_sent", {
         slipId: normalizedTargetSlipId,
       });
@@ -1340,7 +1721,7 @@
       throw createError(ERROR_CODE.ROW_NOT_FOUND, { reason: "target_missing" });
     }
 
-    const rowSlipId = extractRowSlipId(targetRow) || normalizedTargetSlipId;
+    const rowSlipId = extractRowSlipId(targetRow) || normalizedTargetSlipId || (skipDedupe ? `history_test_${Date.now()}` : "");
     if (!rowSlipId) {
       throw createError(ERROR_CODE.ROW_NOT_FOUND, { reason: "slip_id_missing" });
     }
@@ -1364,7 +1745,7 @@
     };
 
     const dedupKey = buildDedupKey(meta);
-    if (await isDuplicate(dedupKey)) {
+    if (shouldCheckDedupe && await isDuplicate(dedupKey)) {
       console.warn("[BetmanPushExt] poll skip reason=duplicate_after_open", {
         slipId: rowSlipId,
       });
@@ -1395,7 +1776,9 @@
       throw createError(ERROR_CODE.WEBHOOK_SEND_FAILED, sendResult);
     }
 
-    await markSent(dedupKey);
+    if (shouldCheckDedupe) {
+      await markSent(dedupKey);
+    }
     console.warn("[BetmanPushExt] webhook send ok", {
       reason,
       slipId: rowSlipId,
@@ -1410,6 +1793,122 @@
       duplicate: false,
       slipId: rowSlipId,
     };
+  }
+
+  async function captureLatestHistoryForTest({ webhookUrl, reason }) {
+    if (historyTestCaptureInProgress || pendingResumeInProgress || pushInProgress) {
+      return false;
+    }
+    if (!isPurchaseHistoryPage()) {
+      return false;
+    }
+    if (!await isTestForceLatestCaptureOnHistoryEnabled()) {
+      return false;
+    }
+
+    const routeToken = getHistoryTestCaptureToken();
+    const isRetryFlow = Boolean(
+      routeToken &&
+      historyTestRetryToken === routeToken &&
+      historyTestRetryAttempt > 0,
+    );
+    const currentRetryAttempt = isRetryFlow ? Number(historyTestRetryAttempt) : 0;
+    if (routeToken && routeToken === lastHistoryTestCaptureToken && !isRetryFlow) {
+      return false;
+    }
+
+    historyTestCaptureInProgress = true;
+    if (isRetryFlow) {
+      historyTestRetryAttempt = 0;
+    }
+
+    const normalizedReason = normalizeText(reason || "history_enter");
+    try {
+      const rows = await waitForPurchaseRowsReady(HISTORY_READY_TIMEOUT_MS);
+      if (!rows.length) {
+        const failCode = ERROR_CODE.ROW_NOT_FOUND;
+        const nextAttempt = currentRetryAttempt + 1;
+        if (HISTORY_TEST_RETRIABLE_CODES.has(failCode) && scheduleHistoryTestCaptureRetry({
+          routeToken,
+          nextAttempt,
+          reason: normalizedReason,
+          failCode,
+        })) {
+          return true;
+        }
+
+        if (routeToken && lastHistoryTestCaptureToken === routeToken) {
+          lastHistoryTestCaptureToken = "";
+        }
+        clearHistoryTestRetryState();
+        console.warn("[BetmanPushExt] history_test_force_capture_failed", {
+          reason: normalizedReason,
+          failCode,
+          attempt: nextAttempt,
+          queueSize: 0,
+          doc_url: location.href,
+        });
+        return false;
+      }
+
+      const headRow = rows[0];
+      const latestSlipId = extractRowSlipId(headRow) || "";
+
+      console.warn("[BetmanPushExt] history_test_force_capture_start", {
+        reason: normalizedReason,
+        attempt: currentRetryAttempt,
+        slipId: latestSlipId || "-",
+        queueSize: rows.length,
+        doc_url: location.href,
+      });
+
+      const result = await captureHistorySlipAndSend({
+        webhookUrl,
+        targetSlipId: latestSlipId,
+        reason: `history_test_${normalizedReason}`,
+        skipDedupe: true,
+      });
+      await setLastSeenHeadSlipId(result.slipId || latestSlipId);
+      if (routeToken) {
+        lastHistoryTestCaptureToken = routeToken;
+      }
+      clearHistoryTestRetryState();
+      console.warn("[BetmanPushExt] history_test_force_capture_sent", {
+        reason: normalizedReason,
+        attempt: currentRetryAttempt,
+        slipId: result.slipId || latestSlipId || "-",
+        queueSize: rows.length,
+        doc_url: location.href,
+      });
+      return true;
+    } catch (error) {
+      const failCode = getErrorCode(error) || ERROR_CODE.SCREENSHOT_CAPTURE_FAILED;
+      const nextAttempt = currentRetryAttempt + 1;
+      if (HISTORY_TEST_RETRIABLE_CODES.has(failCode) && scheduleHistoryTestCaptureRetry({
+        routeToken,
+        nextAttempt,
+        reason: normalizedReason,
+        failCode,
+      })) {
+        return true;
+      }
+
+      if (routeToken && lastHistoryTestCaptureToken === routeToken) {
+        lastHistoryTestCaptureToken = "";
+      }
+      clearHistoryTestRetryState();
+      console.warn("[BetmanPushExt] history_test_force_capture_failed", {
+        reason: normalizedReason,
+        slipId: "-",
+        failCode,
+        attempt: nextAttempt,
+        details: describeCaptureFailure(error),
+        doc_url: location.href,
+      });
+      return false;
+    } finally {
+      historyTestCaptureInProgress = false;
+    }
   }
 
   function scheduleDetect(reason) {
@@ -1546,25 +2045,84 @@
   }
 
   async function detectAndPush(reason) {
+    const normalizedReason = normalizeText(reason || "detect") || "detect";
     if (detectInProgress) {
+      const queue = getFreshPendingCaptureQueue();
+      const testMode = testForceLatestCaptureCacheReady ? cachedTestForceLatestCaptureOnHistory : false;
+      console.warn("[BetmanPushExt] skip_detect_in_progress", buildSkipLogMeta({
+        reason: normalizedReason,
+        queue,
+        webhookUrl: cachedWebhookUrl,
+        testMode,
+      }));
       return;
     }
     detectInProgress = true;
     try {
+      if (!webhookCacheReady || !testForceLatestCaptureCacheReady) {
+        await Promise.all([
+          refreshWebhookCache(),
+          refreshTestForceLatestCaptureFlagCache(),
+        ]);
+      }
+
       const webhookUrl = await getWebhookUrl();
+      const testMode = await isTestForceLatestCaptureOnHistoryEnabled();
+      const queue = getFreshPendingCaptureQueue();
       if (!isValidWebhookUrl(webhookUrl)) {
+        console.warn("[BetmanPushExt] skip_invalid_webhook", buildSkipLogMeta({
+          reason: normalizedReason,
+          queue,
+          webhookUrl,
+          testMode,
+        }));
         return;
       }
 
-      const normalizedReason = normalizeText(reason || "detect") || "detect";
+      if (!isPurchaseHistoryPage()) {
+        lastHistoryTestCaptureToken = "";
+        clearHistoryTestRetryState();
+      }
 
       if (isPaymentResultPage()) {
         await handlePaymentResultEntry(`payment_result_${normalizedReason}`);
         return;
       }
-      if (isPurchaseHistoryPage()) {
-        await resumePendingCapture(`pending_${normalizedReason}`);
+      if (!isPurchaseHistoryPage()) {
+        console.warn("[BetmanPushExt] skip_not_purchase_history", buildSkipLogMeta({
+          reason: normalizedReason,
+          queue,
+          webhookUrl,
+          testMode,
+        }));
+        return;
       }
+
+      if (queue) {
+        const resumed = await resumePendingCapture(`pending_${normalizedReason}`);
+        if (!resumed && testMode) {
+          await captureLatestHistoryForTest({
+            webhookUrl,
+            reason: `history_enter_${normalizedReason}`,
+          });
+        }
+        return;
+      }
+
+      if (!testMode) {
+        console.warn("[BetmanPushExt] skip_no_pending_queue_and_test_off", buildSkipLogMeta({
+          reason: normalizedReason,
+          queue,
+          webhookUrl,
+          testMode,
+        }));
+        return;
+      }
+
+      await captureLatestHistoryForTest({
+        webhookUrl,
+        reason: `history_enter_${normalizedReason}`,
+      });
     } catch (error) {
       console.error("[BetmanPushExt] detect/push failed", error);
     } finally {
@@ -1573,21 +2131,47 @@
   }
 
   async function resumePendingCapture(reason) {
+    const normalizedReason = normalizeText(reason || "pending_resume");
+    let queue = getFreshPendingCaptureQueue();
+    const testMode = await isTestForceLatestCaptureOnHistoryEnabled();
     if (pendingResumeInProgress || pushInProgress) {
-      return;
+      console.warn("[BetmanPushExt] skip_push_or_resume_in_progress", buildSkipLogMeta({
+        reason: normalizedReason,
+        queue,
+        webhookUrl: cachedWebhookUrl,
+        testMode,
+      }));
+      return false;
     }
 
-    let queue = getFreshPendingCaptureQueue();
     if (!queue) {
-      return;
+      console.warn("[BetmanPushExt] skip_no_queue", buildSkipLogMeta({
+        reason: normalizedReason,
+        queue: null,
+        webhookUrl: cachedWebhookUrl,
+        testMode,
+      }));
+      return false;
     }
     if (!isPurchaseHistoryPage()) {
-      return;
+      console.warn("[BetmanPushExt] skip_not_purchase_history", buildSkipLogMeta({
+        reason: normalizedReason,
+        queue,
+        webhookUrl: cachedWebhookUrl,
+        testMode,
+      }));
+      return false;
     }
 
     const webhookUrl = await getWebhookUrl();
     if (!isValidWebhookUrl(webhookUrl)) {
-      return;
+      console.warn("[BetmanPushExt] skip_invalid_webhook", buildSkipLogMeta({
+        reason: normalizedReason,
+        queue,
+        webhookUrl,
+        testMode,
+      }));
+      return false;
     }
 
     pendingResumeInProgress = true;
@@ -1596,13 +2180,13 @@
       while (queue.slipIds.length > 0) {
         const targetSlipId = queue.slipIds[0];
         const attempts = Number(queue.attemptsBySlip[targetSlipId] || 0);
-        const normalizedReason = normalizeText(reason || queue.reason || "pending_resume");
+        const attemptReason = normalizeText(reason || queue.reason || "pending_resume");
 
         try {
           const result = await captureHistorySlipAndSend({
             webhookUrl,
             targetSlipId,
-            reason: normalizedReason,
+            reason: attemptReason,
           });
           if (!result.ok) {
             throw createError(ERROR_CODE.WEBHOOK_SEND_FAILED, result);
@@ -1612,7 +2196,7 @@
           queue.slipIds.shift();
           delete queue.attemptsBySlip[targetSlipId];
           queue.createdAt = Date.now();
-          queue.reason = normalizedReason;
+          queue.reason = attemptReason;
           queue.fingerprint = buildPendingQueueFingerprint(queue.slipIds);
           if (queue.slipIds.length > 0) {
             savePendingCaptureQueue(queue);
@@ -1620,7 +2204,7 @@
             clearPendingCaptureQueue();
           }
           console.warn("[BetmanPushExt] pending_queue_item_sent", {
-            reason: normalizedReason,
+            reason: attemptReason,
             slipId: targetSlipId,
             attempts,
             queueSize: queue.slipIds.length,
@@ -1633,23 +2217,87 @@
           if (isRetriablePendingQueueCode(code) && nextAttempts < MAX_PENDING_RETRIES) {
             queue.attemptsBySlip[targetSlipId] = nextAttempts;
             queue.createdAt = Date.now();
-            queue.reason = normalizedReason;
+            queue.reason = attemptReason;
             queue.fingerprint = buildPendingQueueFingerprint(queue.slipIds);
             savePendingCaptureQueue(queue);
             console.warn("[BetmanPushExt] pending_queue_item_retry", {
-              reason: normalizedReason,
+              reason: attemptReason,
               slipId: targetSlipId,
               attempts: nextAttempts,
               queueSize: queue.slipIds.length,
               doc_url: location.href,
             });
-            return;
+            window.setTimeout(() => {
+              scheduleDetect(`pending_retry_timer_${attemptReason}`);
+            }, 800);
+            console.warn("[BetmanPushExt] pending_queue_retry_scheduled", {
+              reason: attemptReason,
+              slipId: targetSlipId,
+              attempts: nextAttempts,
+              queueSize: queue.slipIds.length,
+              doc_url: location.href,
+            });
+            return true;
+          }
+
+          if (shouldAttemptTextFallback(code, nextAttempts)) {
+            let fallbackResult = null;
+            try {
+              fallbackResult = await sendTextToWebhook(
+                webhookUrl,
+                buildTextFallbackContent({
+                  slipId: targetSlipId,
+                  code,
+                  captureCode: extractCaptureCodeFromError(error),
+                }),
+              );
+            } catch (fallbackError) {
+              fallbackResult = {
+                ok: false,
+                code: getErrorCode(fallbackError) || ERROR_CODE.WEBHOOK_SEND_FAILED,
+                details: describeCaptureFailure(fallbackError),
+              };
+            }
+
+              if (fallbackResult && fallbackResult.ok) {
+                await setLastSeenHeadSlipId(targetSlipId);
+                queue.slipIds.shift();
+                delete queue.attemptsBySlip[targetSlipId];
+                queue.createdAt = Date.now();
+                queue.reason = attemptReason;
+                queue.fingerprint = buildPendingQueueFingerprint(queue.slipIds);
+                if (queue.slipIds.length > 0) {
+                  savePendingCaptureQueue(queue);
+                } else {
+                  clearPendingCaptureQueue();
+                }
+                console.warn("[BetmanPushExt] pending_queue_item_text_fallback_sent", {
+                  reason: attemptReason,
+                  slipId: targetSlipId,
+                  attempts: nextAttempts,
+                  queueSize: queue.slipIds.length,
+                  failCode: code || "-",
+                  doc_url: location.href,
+              });
+              continue;
+            }
+
+            console.warn("[BetmanPushExt] pending_queue_item_text_fallback_failed", {
+              reason: attemptReason,
+              slipId: targetSlipId,
+              attempts: nextAttempts,
+              queueSize: queue.slipIds.length,
+              failCode: code || "-",
+              fallbackCode: normalizeText((fallbackResult && fallbackResult.code) || "-") || "-",
+              fallbackDetails: normalizeText((fallbackResult && fallbackResult.details) || "") || "-",
+              doc_url: location.href,
+            });
           }
 
           queue.slipIds.shift();
           delete queue.attemptsBySlip[targetSlipId];
           queue.createdAt = Date.now();
-          queue.reason = normalizedReason;
+          queue.reason = attemptReason;
           queue.fingerprint = buildPendingQueueFingerprint(queue.slipIds);
           if (queue.slipIds.length > 0) {
             savePendingCaptureQueue(queue);
@@ -1658,7 +2306,7 @@
           }
           await setLastSeenHeadSlipId(targetSlipId);
           console.warn("[BetmanPushExt] pending_queue_item_dropped", {
-            reason: normalizedReason,
+            reason: attemptReason,
             slipId: targetSlipId,
             attempts: nextAttempts,
             queueSize: queue.slipIds.length,
@@ -1674,6 +2322,7 @@
         queueSize: 0,
         doc_url: location.href,
       });
+      return true;
     } finally {
       pendingResumeInProgress = false;
       pushInProgress = false;
@@ -1754,6 +2403,21 @@
       }
       if (STORAGE_KEYS.webhookUrl in changes) {
         cachedWebhookUrl = normalizeText(changes[STORAGE_KEYS.webhookUrl].newValue || "");
+        webhookCacheReady = true;
+        console.warn("[BetmanPushExt] storage_updated_webhook_url", {
+          webhookPresent: Boolean(cachedWebhookUrl),
+          doc_url: location.href,
+        });
+      }
+      if (STORAGE_KEYS.testForceLatestCaptureOnHistory in changes) {
+        testForceLatestCaptureCacheReady = true;
+        cachedTestForceLatestCaptureOnHistory = Boolean(
+          changes[STORAGE_KEYS.testForceLatestCaptureOnHistory].newValue,
+        );
+        console.warn("[BetmanPushExt] storage_updated_test_force_latest_capture", {
+          testMode: cachedTestForceLatestCaptureOnHistory,
+          doc_url: location.href,
+        });
       }
     });
   }
@@ -1770,7 +2434,20 @@
     return;
   }
 
-  void refreshWebhookCache();
   setupObserver();
   setupNavigationHooks();
+  void (async () => {
+    try {
+      await Promise.all([
+        refreshWebhookCache(),
+        refreshTestForceLatestCaptureFlagCache(),
+      ]);
+      scheduleDetect("boot_cache_ready");
+    } catch (error) {
+      console.warn("[BetmanPushExt] boot_cache_refresh_failed", {
+        reason: error instanceof Error ? error.message : String(error),
+        doc_url: location.href,
+      });
+    }
+  })();
 })();

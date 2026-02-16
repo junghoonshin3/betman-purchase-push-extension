@@ -52,6 +52,23 @@
         font-size: 14px;
         box-sizing: border-box;
       }
+      .checkbox-row {
+        margin-top: 14px;
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+      }
+      .checkbox-row input[type="checkbox"] {
+        margin-top: 3px;
+        width: 16px;
+        height: 16px;
+        flex: 0 0 auto;
+      }
+      .checkbox-row label {
+        margin-top: 0;
+        font-weight: 500;
+        line-height: 1.4;
+      }
       .row {
         display: flex;
         gap: 8px;
@@ -99,6 +116,11 @@
 
       <label for="webhook">Discord Webhook URL</label>
       <input id="webhook" type="text" autocomplete="off" placeholder="https://discord.com/api/webhooks/..." />
+
+      <div class="checkbox-row">
+        <input id="test-force-latest-capture" type="checkbox" />
+        <label for="test-force-latest-capture">테스트 모드: 구매내역 페이지 진입 시 최신 1건 즉시 강제 캡처/전송</label>
+      </div>
 
       <div class="row">
         <button id="save" class="primary">저장</button>
